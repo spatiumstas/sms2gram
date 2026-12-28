@@ -14,7 +14,7 @@ REMOTE_VERSION=$(curl -s "https://api.github.com/repos/spatiumstas/sms2gram/rele
 RELEASE_NOTES="$PROJECT_URL/releases/tag"
 MODEM_PATTERN="UsbQmi[0-9]*|UsbLte[0-9]*"
 VK_API_VERSION="5.199"
-SMS_FORWARD_LIMIT=250
+SMS_FORWARD_LIMIT=335
 COMMAND_RESPONSE_LIMIT=3500
 SMSTOOLS3_OUTGOING_DIR="/opt/var/spool/sms/outgoing"
 CURL_TIMEOUT=10
@@ -878,7 +878,11 @@ send_to_sms_forward() {
   local message_len
   local message
   local payload
+  local single_line_message
+  local single_line_tried=0
   local response
+  local http_code
+  local body
   local retry_count=0
   local max_retries=3
   local retry_delay=5
@@ -902,10 +906,11 @@ send_to_sms_forward() {
 
   base_message=$(build_notification_message "$sender" "$timestamp" "$text" "$sms_iface" "plain" "$layout" "$command_response")
   message="$base_message"
-  message_len=$(text_len_chars "$base_message")
+  message_len=$(printf '%s' "$message" | jq -R -s 'explode | map(if . > 65535 then 2 else 1 end) | add // 0')
   if [ "$message_len" -gt "$SMS_FORWARD_LIMIT" ]; then
-    message=$(truncate_text_chars "$base_message" "$SMS_FORWARD_LIMIT")
-    log "SMS-переадресация: сообщение обрезано до ~$SMS_FORWARD_LIMIT символов."
+    message=$(printf '%s' "$message" | jq -R -r -s --argjson n "$SMS_FORWARD_LIMIT" \
+      'explode | reduce .[] as $c ({len: 0, done: false, out: []}; if .done then . else ($c | if . > 65535 then 2 else 1 end) as $w | if .len + $w <= $n then {len: (.len + $w), done: false, out: (.out + [$c])} else .done = true end end) | .out | implode')
+    log "SMS-переадресация: сообщение обрезано до $SMS_FORWARD_LIMIT символов."
   fi
 
   if [ "$SMS_FORWARD_BACKEND" = "smstools3" ]; then
@@ -941,14 +946,26 @@ EOF
 
   while [ $retry_count -lt $max_retries ]; do
     local reason=""
-    response=$(rci "" "$payload")
+    response=$(rci_curl -sS -w '\n%{http_code}' --header "Content-Type: application/json" --request POST --data "$payload" "$RCI_URL/" 2>&1)
+    http_code=$(printf '%s' "$response" | tail -n 1)
+    body=$(printf '%s' "$response" | sed '$d')
 
-    if [ -z "$response" ]; then
-      reason="Пустой ответ RCI"
-    elif echo "$response" | grep -qi 'error'; then
-      reason="$response"
-      else
-        log "Сообщение от $sender переслано на $to через $sms_iface."
+    if [ "$single_line_tried" -eq 0 ] && { [ -z "$body" ] || echo "$body" | grep -qi 'invalid argument'; }; then
+      single_line_tried=1
+      single_line_message=$(printf '%s' "$message" | tr '\r\n' '  ' | tr -s ' ')
+      if [ "$single_line_message" != "$message" ]; then
+        payload=$(jq -n --arg iface "$sms_iface" --arg to "$to" --arg message "$single_line_message" \
+          '[{"sms":{"send":{"interface":$iface,"to":$to,"message":$message}}}]')
+        continue
+      fi
+    fi
+
+    if [ -z "$body" ]; then
+      reason="Пустой ответ RCI (HTTP ${http_code:-unknown})"
+    elif [ "$http_code" != "200" ] || echo "$body" | grep -qi 'error'; then
+      reason="HTTP ${http_code:-unknown}: $body"
+    else
+      log "Сообщение от $sender переслано на $to через $sms_iface."
       return 0
     fi
 
